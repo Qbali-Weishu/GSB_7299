@@ -1,0 +1,20 @@
+[
+    {
+        "name": "mysql_test",
+        "type": "mysql",
+        "host": "localhost",
+        "port": 3306,
+        "user": "root",
+        "password": "root123456",
+        "database": "test_db"
+    },
+    {
+        "name": "postgres_test",
+        "type": "postgres",
+        "host": "localhost",
+        "port": 5432,
+        "user": "postgres",
+        "password": "postgres123456",
+        "database": "test_db"
+    }
+]
