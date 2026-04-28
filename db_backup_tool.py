@@ -16,7 +16,9 @@ import datetime
 import time
 import logging
 import threading
-import requests
+import tempfile
+import csv
+import io
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -32,6 +34,14 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger(__name__)
+
+# 检查必需的依赖库
+try:
+    import requests
+except ImportError:
+    logger.error("缺少必需的依赖库: requests")
+    logger.error("请运行: pip install requests")
+    sys.exit(1)
 
 
 class DatabaseConfig:
@@ -74,6 +84,29 @@ class DatabaseConfig:
             return os.environ[db_env_name]
         
         return ''
+
+
+# 检查数据库驱动（在需要时使用）
+def check_mysql_driver():
+    """检查MySQL驱动是否可用，不可用则报错退出"""
+    try:
+        import mysql.connector
+        return True
+    except ImportError:
+        logger.error("缺少必需的依赖库: mysql-connector-python")
+        logger.error("请运行: pip install mysql-connector-python")
+        sys.exit(1)
+
+
+def check_postgres_driver():
+    """检查PostgreSQL驱动是否可用，不可用则报错退出"""
+    try:
+        import psycopg2
+        return True
+    except ImportError:
+        logger.error("缺少必需的依赖库: psycopg2-binary")
+        logger.error("请运行: pip install psycopg2-binary")
+        sys.exit(1)
 
 
 class BackupTool:
@@ -154,17 +187,18 @@ class BackupTool:
             logger.error(f"备份数据库 {db_config.name} 失败: {e}")
             return None
     
-    def _get_mysql_tables_with_timestamp(self, db_config: DatabaseConfig) -> Dict[str, bool]:
+    def _get_mysql_tables_info(self, db_config: DatabaseConfig) -> Dict[str, Dict]:
         """
-        检查MySQL数据库中哪些表有时间戳字段
-        返回: {表名: 是否有时间戳字段}
+        获取MySQL数据库表的详细信息
+        返回: {表名: {'has_timestamp': bool, 'primary_key': str, 'columns': list}}
         """
-        tables_with_timestamp = {}
+        check_mysql_driver()
+        import mysql.connector
+        from mysql.connector import Error
+        
+        tables_info = {}
         
         try:
-            import mysql.connector
-            from mysql.connector import Error
-            
             connection = mysql.connector.connect(
                 host=db_config.host,
                 port=db_config.port,
@@ -174,11 +208,11 @@ class BackupTool:
             )
             
             if connection.is_connected():
-                cursor = connection.cursor()
+                cursor = connection.cursor(dictionary=True)
                 
                 # 获取所有表
                 cursor.execute("SHOW TABLES")
-                tables = [row[0] for row in cursor.fetchall()]
+                tables = [row[list(row.keys())[0]] for row in cursor.fetchall()]
                 
                 # 检查每个表的字段
                 for table in tables:
@@ -186,44 +220,133 @@ class BackupTool:
                     columns = cursor.fetchall()
                     
                     has_timestamp = False
+                    primary_key = None
+                    column_list = []
+                    
                     for col in columns:
-                        col_name = col[0].lower()
-                        col_type = col[1].lower()
+                        col_name = col['Field']
+                        col_type = col['Type']
+                        col_key = col['Key']
+                        
+                        column_list.append(col_name)
                         
                         # 检查是否是时间戳相关字段
-                        if col_name in ['updated_at', 'modified_at', 'update_time', 'last_modified']:
+                        if col_name.lower() in ['updated_at', 'modified_at', 'update_time', 'last_modified']:
                             has_timestamp = True
-                            break
-                        # 检查是否是timestamp或datetime类型且有ON UPDATE
-                        if 'timestamp' in col_type or 'datetime' in col_type:
-                            if col[3] == 'auto' or 'on update' in str(col).lower():
-                                has_timestamp = True
-                                break
+                        
+                        # 检查主键
+                        if col_key == 'PRI':
+                            primary_key = col_name
                     
-                    tables_with_timestamp[table] = has_timestamp
+                    tables_info[table] = {
+                        'has_timestamp': has_timestamp,
+                        'primary_key': primary_key,
+                        'columns': column_list
+                    }
+                    
                     if has_timestamp:
-                        logger.info(f"表 {table} 有时间戳字段，支持增量备份")
+                        logger.info(f"表 {table}: 有时间戳字段，主键: {primary_key}")
                     else:
-                        logger.info(f"表 {table} 没有时间戳字段，将全量备份")
+                        logger.info(f"表 {table}: 没有时间戳字段，主键: {primary_key}")
                 
                 cursor.close()
                 connection.close()
                 
-        except ImportError:
-            logger.warning("mysql-connector-python 未安装，无法检查表结构，所有表将全量备份")
         except Error as e:
-            logger.warning(f"检查表结构失败: {e}，所有表将全量备份")
+            logger.error(f"获取MySQL表信息失败: {e}")
+            raise
         
-        return tables_with_timestamp
+        return tables_info
+    
+    def _get_postgres_tables_info(self, db_config: DatabaseConfig) -> Dict[str, Dict]:
+        """
+        获取PostgreSQL数据库表的详细信息
+        返回: {表名: {'has_timestamp': bool, 'primary_key': str, 'columns': list}}
+        """
+        check_postgres_driver()
+        import psycopg2
+        from psycopg2.extras import RealDictCursor
+        
+        tables_info = {}
+        
+        try:
+            connection = psycopg2.connect(
+                host=db_config.host,
+                port=db_config.port,
+                user=db_config.user,
+                password=db_config.password,
+                database=db_config.database
+            )
+            
+            cursor = connection.cursor(cursor_factory=RealDictCursor)
+            
+            # 获取所有表（public schema）
+            cursor.execute("""
+                SELECT tablename FROM pg_tables 
+                WHERE schemaname = 'public'
+            """)
+            tables = [row['tablename'] for row in cursor.fetchall()]
+            
+            # 检查每个表的字段
+            for table in tables:
+                cursor.execute(f"""
+                    SELECT column_name, data_type, column_default
+                    FROM information_schema.columns 
+                    WHERE table_name = '{table}' AND table_schema = 'public'
+                    ORDER BY ordinal_position
+                """)
+                columns = cursor.fetchall()
+                
+                # 获取主键
+                cursor.execute(f"""
+                    SELECT kcu.column_name
+                    FROM information_schema.table_constraints tc
+                    JOIN information_schema.key_column_usage kcu 
+                      ON tc.constraint_name = kcu.constraint_name
+                    WHERE tc.table_name = '{table}' 
+                      AND tc.table_schema = 'public'
+                      AND tc.constraint_type = 'PRIMARY KEY'
+                """)
+                pk_result = cursor.fetchone()
+                primary_key = pk_result['column_name'] if pk_result else None
+                
+                has_timestamp = False
+                column_list = []
+                
+                for col in columns:
+                    col_name = col['column_name']
+                    column_list.append(col_name)
+                    
+                    # 检查是否是时间戳相关字段
+                    if col_name.lower() in ['updated_at', 'modified_at', 'update_time', 'last_modified']:
+                        has_timestamp = True
+                
+                tables_info[table] = {
+                    'has_timestamp': has_timestamp,
+                    'primary_key': primary_key,
+                    'columns': column_list
+                }
+                
+                if has_timestamp:
+                    logger.info(f"表 {table}: 有时间戳字段，主键: {primary_key}")
+                else:
+                    logger.info(f"表 {table}: 没有时间戳字段，主键: {primary_key}")
+            
+            cursor.close()
+            connection.close()
+            
+        except Exception as e:
+            logger.error(f"获取PostgreSQL表信息失败: {e}")
+            raise
+        
+        return tables_info
     
     def _backup_mysql(self, db_config: DatabaseConfig, output_file: Path):
         """备份MySQL数据库"""
         
         if self.backup_type == 'full':
-            # 全量备份
             self._backup_mysql_full(db_config, output_file)
         else:
-            # 增量备份
             self._backup_mysql_incremental(db_config, output_file)
     
     def _backup_mysql_full(self, db_config: DatabaseConfig, output_file: Path):
@@ -254,7 +377,15 @@ class BackupTool:
             raise Exception(f"mysqldump 执行失败: {result.stderr}")
     
     def _backup_mysql_incremental(self, db_config: DatabaseConfig, output_file: Path):
-        """MySQL增量备份"""
+        """
+        MySQL增量备份
+        策略：
+        1. 有时间戳字段的表：使用 REPLACE INTO 或 ON DUPLICATE KEY UPDATE
+        2. 无时间戳字段的表：先删除旧数据（DELETE）再全量插入
+        """
+        check_mysql_driver()
+        import mysql.connector
+        
         logger.info(f"执行MySQL增量备份，增量天数: {db_config.incremental_days} 天")
         
         # 计算时间阈值
@@ -262,13 +393,12 @@ class BackupTool:
         cutoff_str = cutoff_time.strftime('%Y-%m-%d %H:%M:%S')
         logger.info(f"只备份 {cutoff_str} 之后修改的数据")
         
-        # 检查表结构
-        tables_info = self._get_mysql_tables_with_timestamp(db_config)
+        # 获取表信息
+        tables_info = self._get_mysql_tables_info(db_config)
         
         if not tables_info:
-            logger.warning("无法获取表信息，执行全量备份作为替代")
-            self._backup_mysql_full(db_config, output_file)
-            return
+            logger.error("无法获取表信息，无法执行增量备份")
+            raise Exception("无法获取表信息")
         
         # 备份表结构（所有表）
         structure_file = output_file.with_suffix('.structure.sql')
@@ -278,73 +408,113 @@ class BackupTool:
         data_file = output_file.with_suffix('.data.sql')
         
         with open(data_file, 'w', encoding='utf-8') as f:
-            f.write("-- 增量备份数据\n")
+            f.write("-- MySQL 增量备份数据\n")
+            f.write(f"-- 生成时间: {datetime.datetime.now()}\n")
             f.write(f"-- 时间阈值: {cutoff_str}\n")
             f.write(f"-- 基于字段: {db_config.incremental_column}\n\n")
             
             # 禁用外键检查
             f.write("SET FOREIGN_KEY_CHECKS=0;\n\n")
             
-            for table, has_timestamp in tables_info.items():
+            for table, info in tables_info.items():
+                has_timestamp = info['has_timestamp']
+                primary_key = info['primary_key']
+                columns = info['columns']
+                
                 if has_timestamp:
-                    # 有时间戳字段，增量备份
-                    logger.info(f"表 {table}: 增量备份 (只备份最近 {db_config.incremental_days} 天的数据)")
+                    # 有时间戳字段，使用智能增量备份
+                    logger.info(f"表 {table}: 增量备份 (基于 {db_config.incremental_column})")
                     
-                    # 检查表是否有数据
-                    try:
-                        import mysql.connector
-                        connection = mysql.connector.connect(
-                            host=db_config.host,
-                            port=db_config.port,
-                            user=db_config.user,
-                            password=db_config.password,
-                            database=db_config.database
-                        )
-                        cursor = connection.cursor()
+                    # 方法1：使用 mysqldump --where 导出增量数据
+                    # 然后在恢复时使用 REPLACE INTO 或 ON DUPLICATE KEY UPDATE
+                    
+                    where_condition = f"`{db_config.incremental_column}` >= '{cutoff_str}'"
+                    
+                    dump_cmd = [
+                        'mysqldump',
+                        f'--host={db_config.host}',
+                        f'--port={db_config.port}',
+                        f'--user={db_config.user}',
+                        f'--password={db_config.password}',
+                        '--no-create-info',
+                        '--skip-triggers',
+                        '--compact',
+                        '--complete-insert',
+                        f'--where={where_condition}',
+                        db_config.database,
+                        table
+                    ]
+                    
+                    result = subprocess.run(dump_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    
+                    if result.returncode == 0 and result.stdout.strip():
+                        # 将 INSERT 转换为 REPLACE INTO 或添加 ON DUPLICATE KEY UPDATE
+                        # 这样恢复时就不会清表，而是智能更新
                         
-                        # 先删除表数据（使用REPLACE INTO或先删除）
-                        f.write(f"-- 表 {table} 的增量数据\n")
-                        f.write(f"DELETE FROM `{table}` WHERE 1=1;\n")
+                        f.write(f"-- 表 {table} 的增量数据 (REPLACE INTO模式)\n")
                         
-                        # 使用mysqldump带where条件
-                        where_condition = f"`{db_config.incremental_column}` >= '{cutoff_str}'"
+                        # 处理SQL：将 INSERT INTO 改为 REPLACE INTO
+                        # 或者在每个 INSERT 后面添加 ON DUPLICATE KEY UPDATE
                         
-                        dump_cmd = [
-                            'mysqldump',
-                            f'--host={db_config.host}',
-                            f'--port={db_config.port}',
-                            f'--user={db_config.user}',
-                            f'--password={db_config.password}',
-                            '--no-create-info',
-                            '--skip-triggers',
-                            '--compact',
-                            '--extended-insert',
-                            '--complete-insert',
-                            f'--where={where_condition}',
-                            db_config.database,
-                            table
-                        ]
+                        sql_lines = result.stdout.strip().split('\n')
                         
-                        result = subprocess.run(dump_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        for line in sql_lines:
+                            line = line.strip()
+                            if not line or line.startswith('--'):
+                                continue
+                            
+                            # 将 INSERT INTO 转换为 REPLACE INTO
+                            if line.upper().startswith('INSERT INTO'):
+                                # 使用 REPLACE INTO（如果有主键冲突则先删除再插入）
+                                # 或者使用 INSERT ... ON DUPLICATE KEY UPDATE
+                                
+                                # 这里选择 REPLACE INTO，更简单直接
+                                # 注意：REPLACE INTO 会删除旧记录再插入，自增ID会变
+                                # 如果需要保留自增ID，应该用 ON DUPLICATE KEY UPDATE
+                                
+                                # 方法1: REPLACE INTO
+                                replaced_line = line.replace('INSERT INTO', 'REPLACE INTO', 1)
+                                f.write(replaced_line + '\n')
+                                
+                            else:
+                                f.write(line + '\n')
                         
-                        if result.returncode == 0 and result.stdout.strip():
-                            f.write(result.stdout)
-                            f.write("\n")
-                            logger.info(f"表 {table}: 导出了增量数据")
-                        else:
-                            logger.info(f"表 {table}: 没有符合条件的增量数据")
+                        logger.info(f"表 {table}: 导出了增量数据 (使用REPLACE INTO)")
+                    else:
+                        logger.info(f"表 {table}: 没有符合条件的增量数据")
+                        f.write(f"-- 表 {table}: 没有符合条件的增量数据\n")
                         
-                        cursor.close()
-                        connection.close()
-                        
-                    except Exception as e:
-                        logger.warning(f"表 {table} 增量备份失败: {e}，执行全量备份")
-                        # 失败时全量备份该表
-                        self._backup_mysql_table_data(db_config, table, f)
                 else:
-                    # 没有时间戳字段，全量备份该表
-                    logger.info(f"表 {table}: 全量备份 (没有时间戳字段)")
-                    self._backup_mysql_table_data(db_config, table, f)
+                    # 无时间戳字段，全量备份（先删旧数据）
+                    logger.info(f"表 {table}: 全量备份 (没有时间戳字段，先删旧数据)")
+                    
+                    # 先生成 DELETE 语句
+                    f.write(f"-- 表 {table} 的全量数据 (先删除旧数据)\n")
+                    f.write(f"DELETE FROM `{table}` WHERE 1=1;\n")
+                    
+                    # 然后全量导出
+                    dump_cmd = [
+                        'mysqldump',
+                        f'--host={db_config.host}',
+                        f'--port={db_config.port}',
+                        f'--user={db_config.user}',
+                        f'--password={db_config.password}',
+                        '--no-create-info',
+                        '--skip-triggers',
+                        '--compact',
+                        '--extended-insert',
+                        db_config.database,
+                        table
+                    ]
+                    
+                    result = subprocess.run(dump_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    
+                    if result.returncode == 0 and result.stdout.strip():
+                        f.write(result.stdout)
+                        f.write("\n")
+                        logger.info(f"表 {table}: 导出了全量数据")
+                    else:
+                        logger.info(f"表 {table}: 没有数据")
             
             # 恢复外键检查
             f.write("\nSET FOREIGN_KEY_CHECKS=1;\n")
@@ -353,7 +523,8 @@ class BackupTool:
         with open(output_file, 'w', encoding='utf-8') as out_f:
             out_f.write("-- MySQL 增量备份\n")
             out_f.write(f"-- 生成时间: {datetime.datetime.now()}\n")
-            out_f.write(f"-- 增量天数: {db_config.incremental_days} 天\n\n")
+            out_f.write(f"-- 增量天数: {db_config.incremental_days} 天\n")
+            out_f.write(f"-- 恢复策略: 有时间戳的表用REPLACE INTO，无时间戳的表先DELETE再INSERT\n\n")
             
             # 写入结构
             if structure_file.exists():
@@ -396,103 +567,12 @@ class BackupTool:
         if result.returncode != 0:
             raise Exception(f"mysqldump 结构备份失败: {result.stderr}")
     
-    def _backup_mysql_table_data(self, db_config: DatabaseConfig, table: str, output_file):
-        """备份单个MySQL表的数据"""
-        cmd = [
-            'mysqldump',
-            f'--host={db_config.host}',
-            f'--port={db_config.port}',
-            f'--user={db_config.user}',
-            f'--password={db_config.password}',
-            '--no-create-info',
-            '--skip-triggers',
-            '--extended-insert',
-            '--complete-insert',
-            db_config.database,
-            table
-        ]
-        
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        
-        if result.returncode == 0:
-            output_file.write(f"\n-- 表 {table} 的数据\n")
-            output_file.write(result.stdout)
-        else:
-            logger.warning(f"备份表 {table} 数据失败: {result.stderr}")
-    
-    def _get_postgres_tables_with_timestamp(self, db_config: DatabaseConfig) -> Dict[str, bool]:
-        """
-        检查PostgreSQL数据库中哪些表有时间戳字段
-        返回: {表名: 是否有时间戳字段}
-        """
-        tables_with_timestamp = {}
-        
-        try:
-            import psycopg2
-            
-            connection = psycopg2.connect(
-                host=db_config.host,
-                port=db_config.port,
-                user=db_config.user,
-                password=db_config.password,
-                database=db_config.database
-            )
-            
-            cursor = connection.cursor()
-            
-            # 获取所有表（public schema）
-            cursor.execute("""
-                SELECT tablename FROM pg_tables 
-                WHERE schemaname = 'public'
-            """)
-            tables = [row[0] for row in cursor.fetchall()]
-            
-            # 检查每个表的字段
-            for table in tables:
-                cursor.execute(f"""
-                    SELECT column_name, data_type 
-                    FROM information_schema.columns 
-                    WHERE table_name = '{table}' AND table_schema = 'public'
-                """)
-                columns = cursor.fetchall()
-                
-                has_timestamp = False
-                for col_name, col_type in columns:
-                    col_name_lower = col_name.lower()
-                    
-                    # 检查是否是时间戳相关字段
-                    if col_name_lower in ['updated_at', 'modified_at', 'update_time', 'last_modified']:
-                        has_timestamp = True
-                        break
-                    # 检查是否是timestamp类型
-                    if 'timestamp' in col_type or 'date' in col_type:
-                        # 检查是否有触发器
-                        pass
-                
-                tables_with_timestamp[table] = has_timestamp
-                if has_timestamp:
-                    logger.info(f"表 {table} 有时间戳字段，支持增量备份")
-                else:
-                    logger.info(f"表 {table} 没有时间戳字段，将全量备份")
-            
-            cursor.close()
-            connection.close()
-            
-        except ImportError:
-            logger.warning("psycopg2 未安装，无法检查表结构，所有表将全量备份")
-        except Exception as e:
-            logger.warning(f"检查表结构失败: {e}，所有表将全量备份")
-        
-        return tables_with_timestamp
-    
     def _backup_postgresql(self, db_config: DatabaseConfig, output_file: Path):
         """备份PostgreSQL数据库"""
         
         if self.backup_type == 'full':
-            # 全量备份
             self._backup_postgresql_full(db_config, output_file)
         else:
-            # 增量备份
             self._backup_postgresql_incremental(db_config, output_file)
     
     def _backup_postgresql_full(self, db_config: DatabaseConfig, output_file: Path):
@@ -521,7 +601,15 @@ class BackupTool:
             raise Exception(f"pg_dump 执行失败: {result.stderr}")
     
     def _backup_postgresql_incremental(self, db_config: DatabaseConfig, output_file: Path):
-        """PostgreSQL增量备份"""
+        """
+        PostgreSQL增量备份
+        策略：
+        1. 使用 pg_dump --where 条件导出增量数据
+        2. 恢复时使用 ON CONFLICT DO UPDATE
+        3. 无时间戳字段的表：先删除旧数据再全量插入
+        """
+        check_postgres_driver()
+        
         logger.info(f"执行PostgreSQL增量备份，增量天数: {db_config.incremental_days} 天")
         
         # 计算时间阈值
@@ -529,15 +617,14 @@ class BackupTool:
         cutoff_str = cutoff_time.strftime('%Y-%m-%d %H:%M:%S')
         logger.info(f"只备份 {cutoff_str} 之后修改的数据")
         
-        # 检查表结构
-        tables_info = self._get_postgres_tables_with_timestamp(db_config)
+        # 获取表信息
+        tables_info = self._get_postgres_tables_info(db_config)
         
         if not tables_info:
-            logger.warning("无法获取表信息，执行全量备份作为替代")
-            self._backup_postgresql_full(db_config, output_file)
-            return
+            logger.error("无法获取表信息，无法执行增量备份")
+            raise Exception("无法获取表信息")
         
-        # 备份结构
+        # 备份表结构
         structure_file = output_file.with_suffix('.structure.sql')
         self._backup_postgresql_structure(db_config, structure_file)
         
@@ -546,18 +633,28 @@ class BackupTool:
         
         with open(data_file, 'w', encoding='utf-8') as f:
             f.write("-- PostgreSQL 增量备份数据\n")
+            f.write(f"-- 生成时间: {datetime.datetime.now()}\n")
             f.write(f"-- 时间阈值: {cutoff_str}\n")
             f.write(f"-- 基于字段: {db_config.incremental_column}\n\n")
             
-            for table, has_timestamp in tables_info.items():
+            for table, info in tables_info.items():
+                has_timestamp = info['has_timestamp']
+                primary_key = info['primary_key']
+                columns = info['columns']
+                
                 if has_timestamp:
-                    # 有时间戳字段，增量备份
-                    logger.info(f"表 {table}: 增量备份 (只备份最近 {db_config.incremental_days} 天的数据)")
+                    # 有时间戳字段，使用 pg_dump --where
+                    logger.info(f"表 {table}: 增量备份 (基于 {db_config.incremental_column})")
                     
-                    # 使用COPY命令导出增量数据
+                    # 使用 pg_dump 的 --table 和 --where 参数
+                    # 注意：pg_dump 的 --where 是针对整个转储的，需要配合 --table
+                    
+                    # 方法：使用 COPY 命令或直接查询导出
+                    # 这里使用更可靠的方式：先查询数据，再生成 INSERT ... ON CONFLICT
+                    
+                    import psycopg2
+                    
                     try:
-                        import psycopg2
-                        
                         connection = psycopg2.connect(
                             host=db_config.host,
                             port=db_config.port,
@@ -568,113 +665,105 @@ class BackupTool:
                         connection.autocommit = True
                         cursor = connection.cursor()
                         
-                        # 先清空表，然后插入增量数据
-                        f.write(f"\n-- 表 {table} 的增量数据\n")
-                        f.write(f"TRUNCATE TABLE \"{table}\" CASCADE;\n")
-                        
-                        # 导出增量数据
-                        copy_query = f"""
-                            COPY (
-                                SELECT * FROM \"{table}\" 
-                                WHERE \"{db_config.incremental_column}\" >= '{cutoff_str}'
-                            ) TO STDOUT WITH (FORMAT csv, HEADER, ENCODING 'UTF8')
+                        # 查询增量数据
+                        query = f"""
+                            SELECT * FROM "{table}" 
+                            WHERE "{db_config.incremental_column}" >= %s
                         """
+                        cursor.execute(query, (cutoff_str,))
+                        rows = cursor.fetchall()
                         
-                        import io
-                        output = io.StringIO()
-                        
-                        try:
-                            cursor.copy_expert(copy_query, output)
-                            csv_data = output.getvalue()
+                        if rows:
+                            # 获取列名
+                            col_names = [desc[0] for desc in cursor.description]
                             
-                            if csv_data.strip():
-                                # 有数据，生成INSERT语句
-                                # 先获取列信息
-                                cursor.execute(f"""
-                                    SELECT column_name FROM information_schema.columns 
-                                    WHERE table_name = '{table}' AND table_schema = 'public'
-                                    ORDER BY ordinal_position
-                                """)
-                                columns = [row[0] for row in cursor.fetchall()]
+                            f.write(f"-- 表 {table} 的增量数据\n")
+                            
+                            # 生成 INSERT ... ON CONFLICT DO UPDATE 语句
+                            for row in rows:
+                                # 构建值列表
+                                values = []
+                                for v in row:
+                                    if v is None:
+                                        values.append('NULL')
+                                    elif isinstance(v, (int, float)):
+                                        values.append(str(v))
+                                    else:
+                                        # 转义单引号
+                                        str_v = str(v).replace("'", "''")
+                                        values.append(f"'{str_v}'")
                                 
-                                # 解析CSV并生成INSERT
-                                lines = csv_data.strip().split('\n')
-                                if len(lines) > 1:  # 有数据行
-                                    for line in lines[1:]:  # 跳过表头
-                                        values = line.split(',')
-                                        # 处理值（需要更完善的CSV解析）
-                                        formatted_values = []
-                                        for v in values:
-                                            v = v.strip()
-                                            if v == '':
-                                                formatted_values.append('NULL')
-                                            elif v.startswith('"') and v.endswith('"'):
-                                                # 去掉引号并转义单引号
-                                                inner_value = v[1:-1].replace("'", "''")
-                                                formatted_values.append(f"'{inner_value}'")
-                                            elif v.replace('.', '', 1).isdigit() and v.count('.') <= 1:
-                                                formatted_values.append(v)
-                                            else:
-                                                # 转义单引号
-                                                escaped_value = v.replace("'", "''")
-                                                formatted_values.append(f"'{escaped_value}'")
-                                        
-                                        cols_str = ', '.join([f'"{c}"' for c in columns])
-                                        vals_str = ', '.join(formatted_values)
-                                        f.write(f'INSERT INTO "{table}" ({cols_str}) VALUES ({vals_str});\n')
+                                # 构建列名列表
+                                cols_str = ', '.join([f'"{c}"' for c in col_names])
+                                vals_str = ', '.join(values)
+                                
+                                if primary_key:
+                                    # 有主键，使用 ON CONFLICT DO UPDATE
+                                    # 构建 SET 子句（排除主键）
+                                    update_cols = [c for c in col_names if c != primary_key]
+                                    set_clause = ', '.join([
+                                        f'"{c}" = EXCLUDED."{c}"' 
+                                        for c in update_cols
+                                    ])
                                     
-                                    logger.info(f"表 {table}: 导出了增量数据")
+                                    insert_sql = f"""INSERT INTO "{table}" ({cols_str}) VALUES ({vals_str})
+ON CONFLICT ("{primary_key}") DO UPDATE SET {set_clause};"""
+                                    f.write(insert_sql + "\n")
                                 else:
-                                    logger.info(f"表 {table}: 没有符合条件的增量数据")
-                        except Exception as e:
-                            logger.warning(f"表 {table} COPY导出失败: {e}")
-                            # 失败时使用SELECT
-                            cursor.execute(f"""
-                                SELECT * FROM "{table}" 
-                                WHERE "{db_config.incremental_column}" >= %s
-                            """, (cutoff_str,))
-                            
-                            rows = cursor.fetchall()
-                            if rows:
-                                # 获取列名
-                                col_names = [desc[0] for desc in cursor.description]
-                                
-                                for row in rows:
-                                    formatted_values = []
-                                    for v in row:
-                                        if v is None:
-                                            formatted_values.append('NULL')
-                                        elif isinstance(v, (int, float)):
-                                            formatted_values.append(str(v))
-                                        else:
-                                            # 转义单引号
-                                            str_value = str(v).replace("'", "''")
-                                            formatted_values.append(f"'{str_value}'")
-                                    
-                                    cols_str = ', '.join([f'"{c}"' for c in col_names])
-                                    vals_str = ', '.join(formatted_values)
+                                    # 无主键，使用普通 INSERT
                                     f.write(f'INSERT INTO "{table}" ({cols_str}) VALUES ({vals_str});\n')
-                                
-                                logger.info(f"表 {table}: 导出了 {len(rows)} 条增量数据")
-                            else:
-                                logger.info(f"表 {table}: 没有符合条件的增量数据")
+                            
+                            logger.info(f"表 {table}: 导出了 {len(rows)} 条增量数据")
+                        else:
+                            logger.info(f"表 {table}: 没有符合条件的增量数据")
+                            f.write(f"-- 表 {table}: 没有符合条件的增量数据\n")
                         
                         cursor.close()
                         connection.close()
                         
                     except Exception as e:
-                        logger.warning(f"表 {table} 增量备份失败: {e}，执行全量备份")
-                        self._backup_postgresql_table_data(db_config, table, f)
+                        logger.error(f"表 {table} 增量备份失败: {e}")
+                        raise
+                        
                 else:
-                    # 没有时间戳字段，全量备份
-                    logger.info(f"表 {table}: 全量备份 (没有时间戳字段)")
-                    self._backup_postgresql_table_data(db_config, table, f)
+                    # 无时间戳字段，全量备份（先删旧数据）
+                    logger.info(f"表 {table}: 全量备份 (没有时间戳字段，先删旧数据)")
+                    
+                    env = os.environ.copy()
+                    env['PGPASSWORD'] = db_config.password
+                    
+                    # 先生成 DELETE 语句
+                    f.write(f"-- 表 {table} 的全量数据 (先删除旧数据)\n")
+                    f.write(f'DELETE FROM "{table}" WHERE 1=1;\n')
+                    
+                    # 然后使用 pg_dump 导出
+                    dump_cmd = [
+                        'pg_dump',
+                        f'--host={db_config.host}',
+                        f'--port={db_config.port}',
+                        f'--username={db_config.user}',
+                        '--no-password',
+                        '--data-only',
+                        '--table', table,
+                        '--column-inserts',
+                        db_config.database
+                    ]
+                    
+                    result = subprocess.run(dump_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                    
+                    if result.returncode == 0 and result.stdout.strip():
+                        f.write(result.stdout)
+                        f.write("\n")
+                        logger.info(f"表 {table}: 导出了全量数据")
+                    else:
+                        logger.info(f"表 {table}: 没有数据")
         
         # 合并结构和数据
         with open(output_file, 'w', encoding='utf-8') as out_f:
             out_f.write("-- PostgreSQL 增量备份\n")
             out_f.write(f"-- 生成时间: {datetime.datetime.now()}\n")
-            out_f.write(f"-- 增量天数: {db_config.incremental_days} 天\n\n")
+            out_f.write(f"-- 增量天数: {db_config.incremental_days} 天\n")
+            out_f.write(f"-- 恢复策略: 有时间戳的表用INSERT ON CONFLICT DO UPDATE，无时间戳的表先DELETE再INSERT\n\n")
             
             # 写入结构
             if structure_file.exists():
@@ -717,36 +806,24 @@ class BackupTool:
         if result.returncode != 0:
             raise Exception(f"pg_dump 结构备份失败: {result.stderr}")
     
-    def _backup_postgresql_table_data(self, db_config: DatabaseConfig, table: str, output_file):
-        """备份单个PostgreSQL表的数据"""
-        env = os.environ.copy()
-        env['PGPASSWORD'] = db_config.password
-        
-        cmd = [
-            'pg_dump',
-            f'--host={db_config.host}',
-            f'--port={db_config.port}',
-            f'--username={db_config.user}',
-            '--no-password',
-            '--data-only',
-            '--table', table,
-            '--column-inserts',
-            db_config.database
-        ]
-        
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-        
-        if result.returncode == 0:
-            output_file.write(f"\n-- 表 {table} 的数据\n")
-            output_file.write(result.stdout)
-        else:
-            logger.warning(f"备份表 {table} 数据失败: {result.stderr}")
-    
     def _compress_file(self, file_path: Path) -> Path:
-        """压缩文件为gzip格式"""
+        """
+        压缩文件为gzip格式
+        文件名: xxx.sql -> xxx.sql.gz
+        """
         logger.info(f"正在压缩文件: {file_path}")
         
+        # 确保文件是 .sql 结尾
+        if not file_path.name.endswith('.sql'):
+            logger.warning(f"文件名 {file_path.name} 不是以 .sql 结尾")
+        
+        # 生成压缩文件名: xxx.sql -> xxx.sql.gz
         compressed_path = file_path.with_name(file_path.name + '.gz')
+        
+        # 双重检查：如果已经是 .sql.gz，不要再次压缩
+        if file_path.name.endswith('.sql.gz'):
+            logger.warning(f"文件 {file_path.name} 已经是 .sql.gz，跳过压缩")
+            return file_path
         
         with open(file_path, 'rb') as f_in:
             with gzip.open(compressed_path, 'wb') as f_out:
@@ -754,6 +831,11 @@ class BackupTool:
         
         # 删除原始SQL文件
         file_path.unlink()
+        
+        # 验证压缩文件名
+        if not compressed_path.name.endswith('.sql.gz'):
+            logger.error(f"压缩文件名错误: {compressed_path.name}")
+            raise Exception(f"压缩文件名错误: {compressed_path.name}")
         
         logger.info(f"压缩完成: {compressed_path}")
         return compressed_path
@@ -786,6 +868,10 @@ class BackupTool:
     def _sync_with_http(self, backup_file: Path):
         """使用HTTP POST发送到接收服务"""
         logger.info(f"使用HTTP同步到: {self.remote_target}")
+        
+        # 验证文件名
+        if not backup_file.name.endswith('.sql.gz'):
+            logger.warning(f"备份文件名 {backup_file.name} 不是以 .sql.gz 结尾")
         
         # 构建URL
         base_url = self.remote_target.rstrip('/')
@@ -899,6 +985,12 @@ class BackupTool:
             backup_file = self.backup_database(db_config)
             
             if backup_file:
+                # 验证文件名
+                if not backup_file.name.endswith('.sql.gz'):
+                    logger.error(f"备份文件名错误: {backup_file.name}，应该以 .sql.gz 结尾")
+                    fail_count += 1
+                    continue
+                
                 success_count += 1
                 # 同步到远程
                 self.sync_to_remote(backup_file)
@@ -932,6 +1024,7 @@ def start_receiver_server(port: int, storage_path: str):
                 
                 if not filename or filename == '/':
                     self.send_response(400)
+                    self.send_header('Content-Type', 'text/plain')
                     self.end_headers()
                     self.wfile.write(b"Missing filename in URL")
                     return
@@ -940,6 +1033,7 @@ def start_receiver_server(port: int, storage_path: str):
                 content_length = int(self.headers.get('Content-Length', 0))
                 if content_length == 0:
                     self.send_response(400)
+                    self.send_header('Content-Type', 'text/plain')
                     self.end_headers()
                     self.wfile.write(b"Missing Content-Length header or empty body")
                     return
@@ -949,12 +1043,15 @@ def start_receiver_server(port: int, storage_path: str):
                 # 读取文件内容
                 file_content = self.rfile.read(content_length)
                 
+                # 验证文件名
+                if not filename.endswith('.sql.gz'):
+                    logger.warning(f"接收到的文件名 {filename} 不是以 .sql.gz 结尾")
+                
                 # 保存文件
                 file_path = storage_dir / filename
                 
                 # 检查是否是gzip文件并验证
                 try:
-                    # 尝试解压验证
                     import io
                     with gzip.GzipFile(fileobj=io.BytesIO(file_content), mode='rb') as f:
                         f.read(100)  # 尝试读取一点数据验证
@@ -986,14 +1083,27 @@ def start_receiver_server(port: int, storage_path: str):
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
+                
+                # 获取文件列表
+                files = []
+                for f in storage_dir.glob('*'):
+                    if f.is_file():
+                        files.append({
+                            'name': f.name,
+                            'size': f.stat().st_size,
+                            'mtime': datetime.datetime.fromtimestamp(f.stat().st_mtime).isoformat()
+                        })
+                
                 response = json.dumps({
                     'status': 'ok',
                     'storage_path': str(storage_dir),
-                    'files': list(f.name for f in storage_dir.glob('*'))
-                })
+                    'files': files,
+                    'file_count': len(files)
+                }, indent=2)
                 self.wfile.write(response.encode('utf-8'))
             else:
                 self.send_response(404)
+                self.send_header('Content-Type', 'text/plain')
                 self.end_headers()
                 self.wfile.write(b"Not Found")
         
@@ -1036,6 +1146,10 @@ def main():
      --backup-type incremental \
      --storage-path ./backups
 
+   增量备份恢复策略:
+   - 有时间戳字段的表: 使用 REPLACE INTO (MySQL) 或 ON CONFLICT DO UPDATE (PostgreSQL)
+   - 无时间戳字段的表: 先 DELETE 再全量 INSERT
+
 3. 从配置文件备份多个数据库:
    python db_backup_tool.py \
      --databases-file databases.json \
@@ -1043,15 +1157,7 @@ def main():
      --storage-path ./backups \
      --retention-days 7
 
-4. 备份后同步到远程（rsync）:
-   python db_backup_tool.py \
-     --databases-file databases.json \
-     --backup-type full \
-     --storage-path ./backups \
-     --remote-target user@backup-server:/backups \
-     --sync-method rsync
-
-5. 备份后发送到本地接收服务（HTTP）:
+4. 备份后发送到本地接收服务（HTTP）:
    # 先启动接收服务（另一个终端）:
    python db_backup_tool.py --receiver --receiver-port 8080 --storage-path ./remote_backups
    
@@ -1062,12 +1168,17 @@ def main():
      --storage-path ./backups \
      --remote-target http://localhost:8080
 
-6. 启动接收服务:
+5. 启动接收服务:
    python db_backup_tool.py --receiver --receiver-port 8080 --storage-path ./remote_backups
 
 环境变量支持:
    MYSQL_PASSWORD / MYSQL_ROOT_PASSWORD / DB_{NAME}_PASSWORD
    PGPASSWORD / POSTGRES_PASSWORD / DB_{NAME}_PASSWORD
+
+依赖库要求:
+   - requests (必需)
+   - mysql-connector-python (MySQL备份需要)
+   - psycopg2-binary (PostgreSQL备份需要)
         '''
     )
     
